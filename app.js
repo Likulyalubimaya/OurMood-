@@ -137,12 +137,6 @@ let selectedMood = null;
 
 let stopListening = null;
 
-let locationWatchId = null;
-let locationIntervalId = null;
-let lastLocationWriteAt = 0;
-let partnerLocationMap = null;
-let partnerLocationMarker = null;
-let locationWriteBusy = false;
 
 let pendingInviteCode =
     tg?.initDataUnsafe?.start_param || null;
@@ -729,379 +723,6 @@ function getCalendarDateKey(
     ).padStart(2, "0")}`;
 
 }
-
-
- // ======================================================
-// LOCATION SHARING — запоминаем согласие пользователя
-// ======================================================
-
-const LOCATION_SHARING_KEY = "ourMoodLocationSharing";
-
-function setMyLocationStatus(text) {
-    const el = $("my-location-status");
-    if (el) el.textContent = text;
-}
-
-function setPartnerLocationStatus(text) {
-    const el = $("partner-location-status");
-    if (el) el.textContent = text;
-}
-
-function getLocationMap() {
-    const mapElement = $("partner-location-map");
-
-    if (!mapElement || !window.L) return null;
-
-    if (!partnerLocationMap) {
-        partnerLocationMap = L.map(mapElement, {
-            zoomControl: true,
-            scrollWheelZoom: false
-        }).setView([20, 0], 2);
-
-        L.tileLayer(
-            "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-            {
-                maxZoom: 19,
-                attribution:
-                    '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-            }
-        ).addTo(partnerLocationMap);
-    }
-
-    setTimeout(() => {
-        partnerLocationMap?.invalidateSize();
-    }, 100);
-
-    return partnerLocationMap;
-}
-
-function renderPartnerLocation(pairData, partnerId) {
-    const map = getLocationMap();
-    const button = $("toggle-location-sharing");
-
-    if (button) {
-        button.disabled = !currentUser || !currentPairId;
-        button.textContent =
-            locationWatchId !== null
-                ? "Отключить геопозицию"
-                : "Включить геопозицию";
-    }
-
-    if (!currentPairId || !partnerId) {
-        if (partnerLocationMarker && map) {
-            map.removeLayer(partnerLocationMarker);
-            partnerLocationMarker = null;
-        }
-
-        setPartnerLocationStatus(
-            currentPairId
-                ? "Ожидаем, когда партнёр подключится 💌"
-                : "Сначала создайте пару или подключитесь к партнёру."
-        );
-
-        return;
-    }
-
-    const location = pairData?.locations?.[partnerId];
-
-    if (
-        !location ||
-        typeof location.latitude !== "number" ||
-        typeof location.longitude !== "number"
-    ) {
-        if (partnerLocationMarker && map) {
-            map.removeLayer(partnerLocationMarker);
-            partnerLocationMarker = null;
-        }
-
-        setPartnerLocationStatus(
-            "Партнёр пока не делится геопозицией 💜"
-        );
-
-        return;
-    }
-
-    const updatedAt = Number(location.updatedAt || 0);
-    const ageMs = Date.now() - updatedAt;
-
-    if (!updatedAt || ageMs > 120000) {
-        if (partnerLocationMarker && map) {
-            map.removeLayer(partnerLocationMarker);
-            partnerLocationMarker = null;
-        }
-
-        setPartnerLocationStatus(
-            "Геопозиция устарела. Попроси партнёра открыть OurMood."
-        );
-
-        return;
-    }
-
-    if (!map) {
-        setPartnerLocationStatus(
-            "Не удалось загрузить карту. Проверь интернет."
-        );
-
-        return;
-    }
-
-    const point = [
-        location.latitude,
-        location.longitude
-    ];
-
-    const icon = L.divIcon({
-        className: "",
-        html: '<div class="ourmood-location-marker"><span>💜</span></div>',
-        iconSize: [38, 38],
-        iconAnchor: [19, 34]
-    });
-
-    if (!partnerLocationMarker) {
-        partnerLocationMarker =
-            L.marker(point, { icon }).addTo(map);
-    } else {
-        partnerLocationMarker.setLatLng(point);
-    }
-
-    map.setView(point, Math.max(map.getZoom(), 15));
-
-    const seconds = Math.max(
-        0,
-        Math.floor(ageMs / 1000)
-    );
-
-    setPartnerLocationStatus(
-        seconds < 10
-            ? "Партнёр делится геопозицией сейчас 💜"
-            : `Последнее обновление: ${seconds} сек. назад`
-    );
-}
-
-async function stopLocationSharing({
-    quiet = false,
-    forgetPreference = false
-} = {}) {
-    if (forgetPreference) {
-        localStorage.removeItem(LOCATION_SHARING_KEY);
-    }
-
-    if (
-        locationWatchId !== null &&
-        locationWatchId !== -1 &&
-        navigator.geolocation
-    ) {
-        navigator.geolocation.clearWatch(locationWatchId);
-    }
-
-    locationWatchId = null;
-    lastLocationWriteAt = 0;
-    locationWriteBusy = false;
-
-    const button = $("toggle-location-sharing");
-
-    if (button) {
-        button.textContent = "Включить геопозицию";
-    }
-
-    setMyLocationStatus("Передача выключена");
-
-    if (currentUser && currentPairId) {
-        try {
-            await updateDoc(
-                doc(db, "pairs", currentPairId),
-                {
-                    [`locations.${currentUser.uid}`]: deleteField()
-                }
-            );
-        } catch (error) {
-            console.warn(
-                "Не удалось удалить геопозицию из пары:",
-                error
-            );
-        }
-    }
-
-    if (!quiet) {
-        setMyLocationStatus(
-            "Передача геопозиции остановлена"
-        );
-    }
-}
-
-function startLocationSharing({ automatic = false } = {}) {
-    if (!currentUser || !currentPairId) {
-        setMyLocationStatus("Сначала создай или присоединись к паре");
-        return;
-    }
-
-    if (locationWatchId !== null || locationIntervalId !== null) {
-        return;
-    }
-
-    if (!automatic) {
-        const accepted = confirm(
-            "Разрешить OurMood передавать твою геопозицию партнёру?\n\n" +
-            "Геопозиция нужна для раздела с картой."
-        );
-
-        if (!accepted) {
-            setMyLocationStatus("Передача геопозиции отменена");
-            return;
-        }
-
-        localStorage.setItem(LOCATION_SHARING_KEY, "true");
-    }
-
-    // Используем специальный API Telegram,
-    // если приложение открыто внутри Telegram.
-    if (tg?.LocationManager) {
-        setMyLocationStatus("Запрашиваем геопозицию...");
-
-        tg.LocationManager.init((data) => {
-            if (!tg.LocationManager.isLocationAvailable) {
-                setMyLocationStatus(
-                    "Геолокация недоступна в Telegram"
-                );
-                return;
-            }
-
-            if (!tg.LocationManager.isAccessGranted) {
-                setMyLocationStatus(
-                    "Разреши доступ к геопозиции в Telegram"
-                );
-
-                // Повторный запрос нужно делать
-                // нажатием пользователя на кнопку.
-                return;
-            }
-
-            requestTelegramLocation();
-        });
-
-        return;
-    }
-
-    // Резервный способ для браузера и компьютера.
-    if (!navigator.geolocation) {
-        setMyLocationStatus("Геолокация не поддерживается");
-        return;
-    }
-
-    setMyLocationStatus("Запрашиваем геопозицию...");
-
-    locationWatchId = navigator.geolocation.watchPosition(
-        async (position) => {
-            await saveLocation(
-                position.coords.latitude,
-                position.coords.longitude
-            );
-
-            setMyLocationStatus(
-                "Геопозиция передаётся партнёру 📍"
-            );
-        },
-        (error) => {
-            console.error("Ошибка геолокации:", error);
-
-            locationWatchId = null;
-
-            setMyLocationStatus(
-                "Не удалось получить геопозицию. Проверь разрешения телефона."
-            );
-        },
-        {
-            enableHighAccuracy: true,
-            maximumAge: 10000,
-            timeout: 15000
-        }
-    );
-}
-
-
-// Получение координат через Telegram.
-function requestTelegramLocation() {
-    if (!tg?.LocationManager) {
-        return;
-    }
-
-    tg.LocationManager.getLocation((location) => {
-        if (!location) {
-            setMyLocationStatus(
-                "Telegram не передал геопозицию"
-            );
-            return;
-        }
-
-        saveLocation(
-            location.latitude,
-            location.longitude
-        ).then(() => {
-            setMyLocationStatus(
-                "Геопозиция передаётся партнёру 📍"
-            );
-        });
-    });
-}
-
-
-// Сохранение координат в Firebase.
-async function saveLocation(latitude, longitude) {
-    if (!currentUser || !currentPairId) {
-        return;
-    }
-
-    try {
-        const pairRef = doc(db, "pairs", currentPairId);
-
-        await updateDoc(pairRef, {
-            [`locations.${currentUser.uid}`]: {
-                latitude,
-                longitude,
-                updatedAt: Date.now()
-            }
-        });
-    } catch (error) {
-        console.error(
-            "Ошибка сохранения геопозиции:",
-            error
-        );
-
-        setMyLocationStatus(
-            "Не удалось сохранить геопозицию"
-        );
-    }
-}
-
-// Повторное включение без нового подтверждения,
-// если пользователь ранее согласился.
-function resumeSavedLocationSharing() {
-    if (
-        localStorage.getItem(LOCATION_SHARING_KEY) === "true" &&
-        currentUser &&
-        currentPairId &&
-        locationWatchId === null
-    ) {
-        startLocationSharing({
-            automatic: true
-        });
-    }
-}
-
-$("toggle-location-sharing")?.addEventListener(
-    "click",
-    () => {
-        if (locationWatchId !== null) {
-            void stopLocationSharing({
-                forgetPreference: true
-            });
-        } else {
-            startLocationSharing();
-        }
-    }
-);
-
-
 // ======================================================
 // LISTEN TO PAIR
 // ======================================================
@@ -1221,7 +842,6 @@ function updatePairButtons() {
                     id =>
                         id !== currentUser?.uid
                 );
-            renderPartnerLocation(pairData, partnerId || null);
 
             if (!partnerId) {
 
@@ -1322,7 +942,6 @@ async function restorePair(pairId) {
 
 
         listenToPair(pairId);
-        resumeSavedLocationSharing();
 
     } catch (error) {
 
@@ -1803,7 +1422,6 @@ async function joinPairByCode(rawCode) {
 
 
             listenToPair(code);
-            resumeSavedLocationSharing();
 
             return;
 
@@ -1867,7 +1485,6 @@ async function joinPairByCode(rawCode) {
 
 
         listenToPair(code);
-        resumeSavedLocationSharing();
 
 
         alert(
@@ -1948,10 +1565,6 @@ $("leave-pair")?.addEventListener(
 
         }
 
-        await stopLocationSharing({
-            quiet: true,
-            forgetPreference: true
-        });
 
 
         try {
